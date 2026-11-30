@@ -12,7 +12,6 @@ import { parseLineupText } from '@/lib/aufstellungstext';
 import * as BlogImport from '@/lib/blog-import';
 import * as Blog from '@/lib/blog-archiv';
 import { waitUntil } from '@vercel/functions';
-import { createReport as berichtCreate } from '@/lib/bericht';
 import * as Inbox from '@/lib/kicker-inbox';
 import * as HOF from '@/lib/halloffame';
 
@@ -297,7 +296,6 @@ export const finalizeRoundAction = wrap(async (roundId, final, grund) => { const
   // Hinweis an die Manager (nur wenn der Mailversand eingerichtet ist; einmal je Runde und Empfänger)
   try { const M = await import('@/lib/mail'); if (M.mailReady()) waitUntil((async () => { const rd = await D.roundById(roundId); for (const u of await M.recipients()) await M.sendMail({ to: u.email, userId: u.id, roundId, kind: 'ausgewertet', once: true, subject: `RLB: ${rd.label} ist ausgewertet`, text: `Hallo ${u.name}\n\n${rd.label} ist ausgewertet, die Gebote sind aufgelöst.\n\nTabelle: ${M.appUrl()}/\nRunde: ${M.appUrl()}/runde/${roundId}\nBericht: ${M.appUrl()}/bericht\nTransfermarkt: ${M.appUrl()}/markt` }); })()); } catch { /* Mail ist Beigabe */ }
   return ok('Runde abgeschlossen. Der Spieltagsbericht wird jetzt erstellt (Seite «Bericht»).'); });
-export const berichtAction = wrap(async (roundId, opts = {}) => { await requireAdmin(); try { const log = await berichtCreate(roundId, opts); revalidatePath('/bericht'); return ok(log.join(' · ')); } catch (e) { revalidatePath('/bericht'); return fail(e.message); } });
 export const splitNachtragAction = wrap(async (matchId) => { const a = await requireAdmin();
   const m = await one('select * from matches where id=$1', [matchId]); if (!m) return fail('Spiel nicht gefunden');
   const teams = await q('select id, full_name from clubs where oldb_team_id in ($1,$2)', [m.team1, m.team2]);

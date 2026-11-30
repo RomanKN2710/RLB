@@ -7,6 +7,7 @@ import * as D from './data';
 import * as R from './rules';
 import { potential } from './potential';
 import { roundAwards } from './auszeichnungen';
+import { textAusAntwort, fehlerText } from './bericht-antwort';
 
 let ready = false;
 export async function ensureTable() { if (ready) return; await q(`create table if not exists reports (round_id int primary key references rounds(id), text text, facts jsonb, model text, created_at timestamptz not null default now(), sent_at timestamptz, sent_to text[], error text)`); ready = true; }
@@ -26,7 +27,7 @@ export async function buildFacts(roundId) {
   const transfers = await q("select t.type, t.player_name, t.price, m.name as manager from transfers t join managers m on m.id=t.manager_id where t.round_id=$1 and t.type in ('kauf','entlassung')", [round.id]);
   const managers = b.managerIds.map(m => {
     const lu = d.lineups[m]; const entries = lu ? lu.entries : {};
-    const spieler = Object.entries(entries).map(([pid, e]) => { const p = b.players[pid]; const r = d.results[pid] || {}; const v = R.entryValues(p, e.pos, r, d.clubRes); const st = Number(r.start) || 0;
+    const spieler = Object.entries(entries).filter(([pid]) => b.players[pid]).map(([pid, e]) => { const p = b.players[pid]; const r = d.results[pid] || {}; const v = R.entryValues(p, e.pos, r, d.clubRes); const st = Number(r.start) || 0;
       return { name: p.name, verein: p.club, pos: e.pos, einsatz: st === 1 ? 'Startelf' : st === 2 ? 'eingewechselt' : 'nicht gespielt', punkte: v.punkte, zu_null: v.shutout, assists: v.assist, tore: v.tore, karten: r.karten === 2 ? 'Gelb-Rot' : r.karten === 3 ? 'Rot' : r.karten === 4 ? 'Rot nach Gelb' : r.karten === 1 ? 'Gelb' : '', team_der_runde: v.tdr }; });
     const t = table.find(x => x.manager_id === m); const pv = prev ? prev.find(x => x.manager_id === m) : null; const f = form.find(x => x.manager_id === m);
     const pr = potRound ? potRound.det[m] : null;
@@ -53,20 +54,24 @@ Regeln:
 - Länge: 700 bis 1000 Wörter. Markdown mit ## für die Abschnitte und ### je Manager. Fettdruck sparsam.
 - Keine Einleitung über dich selbst, keine Hinweise auf Datenquellen oder KI.`;
 
-/** Bericht mit Claude schreiben. */
-export async function generateReportText(facts) {
-  if (!process.env.ANTHROPIC_API_KEY) throw new Error('ANTHROPIC_API_KEY fehlt in den Umgebungsvariablen');
+/* Zeit und Länge: Die Funktion /api/bericht darf 300 s laufen. Das Modell denkt immer mit, und das Nachdenken zählt zu max_tokens:
+   mit 8000 blieb für den Text manchmal nichts oder nur ein Teil übrig. Jetzt ist Platz für beides, und nach LIMIT_MS bricht der Aufruf
+   mit einer klaren Meldung ab, statt dass Vercel die Funktion ohne Spur beendet. */
+const LIMIT_MS = Number(process.env.BERICHT_LIMIT_MS) || 270000;   // nur für Tests kürzer stellbar
+
+/** Bericht mit Claude schreiben. effort: 'medium' (Standard) oder 'low' für den schlankeren zweiten Versuch am Morgen danach. */
+export async function generateReportText(facts, { effort = 'medium' } = {}) {
+  if (!process.env.ANTHROPIC_API_KEY) throw new Error('ANTHROPIC_API_KEY fehlt in den Umgebungsvariablen (Vercel)');
   const client = new Anthropic();
   const stream = client.messages.stream({
-    model: 'claude-opus-5-5', max_tokens: 8000, output_config: { effort: 'medium' },   // aktuelle Generation (Umstellung 03.11.2026)
+    model: 'claude-opus-5-5', max_tokens: 24000, output_config: { effort: effort === 'low' ? 'low' : 'medium' },   // aktuelle Generation (Umstellung 03.11.2026)
     system: SYSTEM,
     messages: [{ role: 'user', content: `Schreib den Bericht zu ${facts.runde}. Daten:\n\n${JSON.stringify(facts)}` }],
   });
-  const msg = await stream.finalMessage();
-  if (msg.stop_reason === 'refusal') throw new Error('Bericht abgelehnt: ' + (msg.stop_details?.explanation || ''));
-  const text = msg.content.filter(b => b.type === 'text').map(b => b.text).join('\n').trim();
-  if (!text) throw new Error('Leere Antwort');
-  return { text, model: msg.model };
+  const timer = setTimeout(() => stream.abort(), LIMIT_MS);
+  try { const msg = await stream.finalMessage(); return { text: textAusAntwort(msg), model: msg.model }; }
+  catch (e) { throw new Error(fehlerText(e, Anthropic)); }
+  finally { clearTimeout(timer); }
 }
 
 /** Sehr kleiner Markdown-Renderer (Überschriften, Absätze, Listen, fett/kursiv) für Seite und Mail. */
@@ -84,15 +89,14 @@ export function md2html(md) {
   return out.join('\n');
 }
 
-/** Bericht erstellen, falls er fehlt (oder force). */
-export async function createReport(roundId, { force = false } = {}) {
+/** Bericht erstellen, falls er fehlt (oder force). Schlägt etwas fehl, steht der Grund in reports.error und auf der Seite «Bericht». */
+export async function createReport(roundId, { force = false, effort } = {}) {
   await ensureTable(); const round = await D.roundById(roundId); if (!round) throw new Error('Runde fehlt');
   if (round.status !== 'final') throw new Error('Runde ist nicht abgeschlossen');
   const rep = await one('select * from reports where round_id=$1', [roundId]);
   if (rep && rep.text && !force) return ['Bericht vorhanden'];
-  const facts = await buildFacts(roundId);
-  try { const g = await generateReportText(facts);
+  try { const facts = await buildFacts(roundId); const g = await generateReportText(facts, { effort });
     await q(`insert into reports(round_id,text,facts,model,created_at,error) values($1,$2,$3,$4,now(),null) on conflict(round_id) do update set text=excluded.text, facts=excluded.facts, model=excluded.model, created_at=now(), error=null`, [roundId, g.text, JSON.stringify(facts), g.model]);
     return ['Bericht erstellt (' + g.model + ')']; }
-  catch (e) { await q(`insert into reports(round_id,facts,error) values($1,$2,$3) on conflict(round_id) do update set facts=excluded.facts, error=excluded.error`, [roundId, JSON.stringify(facts), e.message]); throw e; }
+  catch (e) { await q(`insert into reports(round_id,error) values($1,$2) on conflict(round_id) do update set error=excluded.error`, [roundId, e.message]).catch(() => {}); throw e; }   // ein vorhandener Bericht bleibt stehen
 }

@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
-import { q, getSetting, setSetting } from '@/lib/db';
+import { q, one, getSetting, setSetting } from '@/lib/db';
+import { waitUntil } from '@vercel/functions';
 import * as D from '@/lib/data';
 import { sendMail, recipients, mailReady, appUrl } from '@/lib/mail';
 import { healthReport } from '@/lib/health';
@@ -10,7 +11,8 @@ const fmt = d => new Date(d).toLocaleString('de-CH', { timeZone: 'Europe/Zurich'
 
 /* Täglicher Lauf am Morgen (Vercel Cron oder /api/cron/erinnerung?key=CRON_SECRET):
    1) Manager ohne gespeicherte Aufstellung erinnern, wenn die Deadline in den nächsten 30 Stunden liegt.
-   2) Den Admins melden, wenn etwas Aufmerksamkeit braucht (Sync steht, Runde nicht abgeschlossen, Abgänge offen …). */
+   2) Den Admins melden, wenn etwas Aufmerksamkeit braucht (Sync steht, Runde nicht abgeschlossen, Abgänge offen …).
+   3) Fehlt der Spieltagsbericht der zuletzt abgeschlossenen Runde, ihn nochmals anstossen (höchstens zweimal von selbst). */
 export async function GET(req) {
   const key = new URL(req.url).searchParams.get('key'); const auth = req.headers.get('authorization') || '';
   if (!process.env.CRON_SECRET || (key !== process.env.CRON_SECRET && auth !== `Bearer ${process.env.CRON_SECRET}`)) return NextResponse.json({ error: 'forbidden' }, { status: 403 });
@@ -36,6 +38,11 @@ export async function GET(req) {
         out.admins.push({ user: a.id, ok: r.ok, hinweis: r.skipped || r.error || null }); }
       if (out.admins.some(x => x.ok)) await setSetting('admin_meldung_stand', { stand, at: new Date().toISOString() }); }
     out.warnungen = hr.warnungen;
+    try { const letzte = await one("select r.id, r.label, coalesce(p.text,'') as text from rounds r left join reports p on p.round_id=r.id where r.status='final' order by r.number desc limit 1");
+      if (letzte && !letzte.text && process.env.ANTHROPIC_API_KEY) { const k = `bericht_auto_${letzte.id}`; const n = (await getSetting(k))?.n || 0;
+        if (n < 2) { await setSetting(k, { n: n + 1, at: new Date().toISOString() }); const { triggerReport } = await import('@/lib/blog-import'); const rep = triggerReport(letzte.id, { effort: 'low' }); if (rep) waitUntil(rep); out.bericht = `${letzte.label}: Bericht fehlte, neu angestossen (Versuch ${n + 1} von 2)`; }
+        else out.bericht = `${letzte.label}: Bericht fehlt weiterhin – auf der Seite «Bericht» von Hand anstossen`; } }
+    catch (e) { out.bericht = 'Bericht nicht angestossen: ' + e.message; }
     return NextResponse.json({ ok: true, ...out });
   } catch (e) { return NextResponse.json({ ok: false, error: e.message, ...out }, { status: 500 }); }
 }

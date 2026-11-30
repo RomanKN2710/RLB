@@ -292,10 +292,10 @@ export async function finalizeRound(userId, roundId) {
   await audit(userId, 'round_status', { roundId, final: true });
 }
 /** Spieltagsbericht im Hintergrund anstossen (eigene Funktion mit laengerer Laufzeit). */
-export function triggerReport(roundId) {
+export function triggerReport(roundId, { effort } = {}) {
   const base = process.env.APP_URL || (process.env.VERCEL_PROJECT_PRODUCTION_URL ? 'https://' + process.env.VERCEL_PROJECT_PRODUCTION_URL : 'http://127.0.0.1:' + (process.env.PORT || 3000));
   if (!process.env.CRON_SECRET) return null;
-  return fetch(`${base}/api/bericht?round_id=${roundId}&key=${process.env.CRON_SECRET}`, { method: 'POST' }).catch(e => console.error('Bericht', e.message));
+  return fetch(`${base}/api/bericht?round_id=${roundId}${effort === 'low' ? '&effort=low' : ''}&key=${process.env.CRON_SECRET}`, { method: 'POST' }).catch(e => console.error('Bericht', e.message));
 }
 
 /** Vorschau: Aufstellungen und Gebote aus demselben Text. */

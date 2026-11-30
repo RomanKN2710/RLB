@@ -31,6 +31,9 @@ export async function healthReport() {
     add('Grundregeln (Budget, Kadergrösse, doppelte Spieler)', probs.length === 0, probs.length ? probs.join('; ') : 'in Ordnung'); if (hinw.length) info('Kadergrösse', hinw.map(x => x.replace(/^Hinweis: /, '')).join('; '));
     const { rlbLeavers } = await import('./squads'); const weg = await rlbLeavers(b); add('Abgänge aus der Bundesliga', weg.length === 0, weg.length ? `${weg.map(w => w.player.name).join(', ')}: laut kicker in keinem Kader mehr – Abgang buchen` : 'keine offenen'); }
   catch (e) { add('Grundregeln', false, 'Prüfung fehlgeschlagen: ' + e.message); }
+  try { const ohne = await q("select r.label, p.error from rounds r left join reports p on p.round_id=r.id where r.status='final' and coalesce(p.text,'')='' order by r.number");
+    if (!process.env.ANTHROPIC_API_KEY) add('Spieltagsberichte', false, 'ANTHROPIC_API_KEY fehlt in Vercel – ohne ihn entsteht kein Bericht');
+    else add('Spieltagsberichte', ohne.length === 0, ohne.length ? ohne.map(o => `${o.label}: kein Bericht${o.error ? ` (${o.error})` : ''}`).join('; ') + ' – entsteht nach dem Abschluss in ein bis drei Minuten, sonst auf der Seite «Bericht» neu anstossen' : 'für jede abgeschlossene Runde vorhanden'); } catch { /* Tabelle fehlt noch */ }
   add('Sitzungsschlüssel', !authSecretMissing(), authSecretMissing() ? 'AUTH_SECRET fehlt in Vercel – bitte eintragen' : 'gesetzt');
   info('E-Mails der App', mailReady() ? 'eingerichtet (Erinnerungen, Passwort zurücksetzen, Meldungen an die Admins)' : 'nicht eingerichtet: RESEND_API_KEY und MAIL_FROM in Vercel fehlen');
   info('Schlüssel für den kicker-Eingang', process.env.INBOX_KEY ? 'eigener Schlüssel INBOX_KEY gesetzt' : 'ohne INBOX_KEY nutzt das Handy-Skript CRON_SECRET');
