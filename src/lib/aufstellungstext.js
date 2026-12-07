@@ -194,7 +194,7 @@ function lineEvents(line, mode) {
  * opts: {clubs, roundNumbers, roundLabel, baseOf(managerId) -> {entries}|null (Vorrunde, fuer reine Wechsel-Posts),
  *        goneOf(managerId) -> [Spieler, die nicht mehr im Kader sind], eventualOf(managerId) -> [{inId, outId}] (gewonnene Gebote
  *        mit Eventualauftrag), notBefore (Deadline der Vorrunde), deadline}
- * Liefert {blocks: [{managerId, name, title, entries, found, unmatched, ambiguous, problems, notes, ok, art}], missing, unclear, skipped}
+ * Liefert {blocks: [{managerId, name, title, entries, found, unmatched, ambiguous, problems, notes, ok, art, ersetzt: {reinId: [rausIds]}}], missing, unclear, skipped}
  */
 export function parseLineupText(text, managers, kaderOf, opts = {}) {
   const lines = String(text || '').replace(/\r/g, '').split('\n').map(l => l.replace(/ /g, ' ').trim());
@@ -228,7 +228,7 @@ export function parseLineupText(text, managers, kaderOf, opts = {}) {
   for (const { manager, posts } of per.values()) {
     const kader = kaderOf(manager.id) || []; const gone = (opts.goneOf && opts.goneOf(manager.id)) || [];
     const byId = Object.fromEntries([...gone, ...kader].map(p => [p.id, p]));
-    const notes = [], unmatched = [], ambiguous = [], titles = []; let state = null, art = null; const marks = {}; const explicit = new Set();
+    const notes = [], unmatched = [], ambiguous = [], titles = []; let state = null, art = null; const marks = {}; const repl = {}; const explicit = new Set();
     for (const r of posts) {
       unmatched.push(...r.unmatched); ambiguous.push(...r.ambiguous); notes.push(...r.notes);
       if (r.kind === 'leer') continue;
@@ -247,7 +247,7 @@ export function parseLineupText(text, managers, kaderOf, opts = {}) {
       // Elf-Liste zuerst: stehen genau 11 Spieler im Post, gilt diese Liste; die Wechselzeilen darunter erklaeren nur noch
       if (voll && Object.keys(r.list).length === 11) {
         for (const w of r.subs) { const ignored = [];
-          w.ins.forEach(i => { if (state[i.p.id]) { if (w.outs.length) marks[i.p.id] = `für ${w.outs.map(o => o.p.name).join(', ')}`; } else ignored.push(i.p.name + ' rein'); });
+          w.ins.forEach(i => { if (state[i.p.id]) { if (w.outs.length) { marks[i.p.id] = `für ${w.outs.map(o => o.p.name).join(', ')}`; repl[i.p.id] = w.outs.map(o => o.p.id); } } else ignored.push(i.p.name + ' rein'); });
           w.outs.forEach(o => { if (state[o.p.id] && !w.ins.some(i => i.p.id === o.p.id)) ignored.push(o.p.name + ' raus'); });
           if (ignored.length) notes.push(`Wechselzeile «${[...w.ins, ...w.outs].map(x => x.raw?.trim() || x.p.name).join(' / ')}» nicht angewendet (${ignored.join(', ')}) – die Elf-Liste im Post zählt`); }
         continue; }
@@ -258,10 +258,10 @@ export function parseLineupText(text, managers, kaderOf, opts = {}) {
         for (const o of w.outs) { if (w.ins.some(i => i.p.id === o.p.id)) continue;
           if (state[o.p.id]) { freed.push(state[o.p.id].pos); delete state[o.p.id]; } else if (!voll) notes.push(`${o.p.name} soll raus, stand aber nicht in der Aufstellung`); }
         w.ins.forEach((i, k) => {
-          if (state[i.p.id]) { const np = i.want.find(x => positionsOf(i.p).includes(x)); if (np) state[i.p.id].pos = np; if (!voll) notes.push(`${i.p.name} stand schon in der Aufstellung`); else if (w.outs.length) marks[i.p.id] = `für ${w.outs.map(o => o.p.name).join(', ')}`; return; }
+          if (state[i.p.id]) { const np = i.want.find(x => positionsOf(i.p).includes(x)); if (np) state[i.p.id].pos = np; if (!voll) notes.push(`${i.p.name} stand schon in der Aufstellung`); else if (w.outs.length) { marks[i.p.id] = `für ${w.outs.map(o => o.p.name).join(', ')}`; repl[i.p.id] = w.outs.map(o => o.p.id); } return; }
           const allowed = positionsOf(i.p); const cand = [...i.want, freed[k], ...freed].filter(Boolean);
           state[i.p.id] = { pos: cand.find(x => allowed.includes(x)) || i.p.base_pos };
-          marks[i.p.id] = w.outs.length ? `für ${w.outs.map(o => o.p.name).join(', ')}` : 'neu';
+          marks[i.p.id] = w.outs.length ? `für ${w.outs.map(o => o.p.name).join(', ')}` : 'neu'; if (w.outs.length) repl[i.p.id] = w.outs.map(o => o.p.id);
         });
       }
     }
@@ -285,7 +285,7 @@ export function parseLineupText(text, managers, kaderOf, opts = {}) {
     if (Object.keys(state).length > 11 && baseAll) { const neu = Object.keys(state).filter(pid => !baseAll[pid]).map(pid => byId[pid]?.name || pid); if (neu.length) problems.push(`neu gegenüber der Vorrunde: ${neu.join(', ')} – wer geht dafür raus? (z. B. «X für Y» schreiben)`); }
     if (ambiguous.length) problems.unshift(...ambiguous.map(a => `«${a.raw.trim()}» ist mehrdeutig: ${a.options.join(' oder ')}`));
     if (art === 'wechsel' || art === 'vorrunde') notes.unshift(art === 'vorrunde' ? 'Keine Wechsel: Aufstellung der Vorrunde' : 'Nur Wechsel gepostet: Aufstellung der Vorrunde mit diesen Wechseln');
-    out.push({ managerId: manager.id, name: manager.name, title: titles.join(' + ') || posts.map(p => p.title).join(' + '), entries: state, found, unmatched: [...new Set(unmatched)], ambiguous, problems, notes: [...new Set(notes)], ok: problems.length === 0, art });
+    out.push({ managerId: manager.id, name: manager.name, title: titles.join(' + ') || posts.map(p => p.title).join(' + '), entries: state, found, unmatched: [...new Set(unmatched)], ambiguous, problems, notes: [...new Set(notes)], ok: problems.length === 0, art, ersetzt: repl });
   }
   return { blocks: out, missing: managers.filter(m => !per.has(m.id)).map(m => m.name), unclear, skipped };
 }

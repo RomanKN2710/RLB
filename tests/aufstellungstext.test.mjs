@@ -180,3 +180,20 @@ describe('Review 24.11.2026: Abschnitte und Manager-Erkennung', () => {
     assert.deepEqual(parseLineupText(text, managers, kaderOf, { roundNumbers: [110, 11] }).blocks.map(b => b.name), ['Arbi']);
   });
 });
+
+describe('gebotener Spieler steht schon in der Elf (Eventualauftrag aus der Aufstellung, Entscheid 07.12.2026)', () => {
+  // Der Blog-Import reicht offene Gebote als Kandidaten in den Kader (Kennung «gebot:…»); der Leser meldet, wen sie ersetzen
+  const rofe = mid('Röfe'); const base = base4(rofe).entries; const byId = Object.fromEntries(kader[rofe].map(p => [p.id, p]));
+  const sturm = Object.keys(base).filter(pid => base[pid].pos === 'S').map(pid => byId[pid]); const evora = { id: 'gebot:evora', name: 'Codjo-Evora', club: 'Bayern', base_pos: 'S', extra_pos: [], gebot: true, alias: ['noah', 'codjo', 'evora'] };
+  const mit = id => id === rofe ? [...kader[rofe], evora] : kader[id];
+  const lesen = body => block(parseLineupText(blogger([post('Aufstellung Runde 5 - Team Röfe', body)]), managers, mit, { roundNumbers: [50, 5], baseOf: base4 }), 'Röfe');
+  test('«S Codjo Evora, Bayern für S X»: der Neue steht in der Elf, X ist als Ersetzter gemeldet', () => {
+    const x = lesen(`Auswechslung:\nS Codjo Evora, Bayern für S ${sturm[0].name}, ${sturm[0].club}`);
+    assert.ok(x.entries['gebot:evora'], 'Kandidat in der Elf'); assert.equal(x.entries[sturm[0].id], undefined); assert.deepEqual(x.ersetzt['gebot:evora'], [sturm[0].id]); assert.equal(Object.keys(x.entries).length, 11);
+  });
+  test('nur der Nachname genügt («Evora für X»)', () => { const x = lesen(`Wechsel:\nEvora für ${sturm[0].name}`); assert.deepEqual(x.ersetzt['gebot:evora'], [sturm[0].id]); });
+  test('ohne Gebot bleibt der Name unbekannt (nicht im Kader)', () => {
+    const x = block(parse(blogger([post('Aufstellung Runde 5 - Team Röfe', `Auswechslung:\nS Codjo Evora, Bayern für S ${sturm[0].name}, ${sturm[0].club}`)]), { roundNumbers: [50, 5], baseOf: base4 }), 'Röfe');
+    assert.ok(x.unmatched.some(n => /Evora/.test(n))); assert.equal(Object.keys(x.entries).some(pid => pid.startsWith('gebot:')), false);
+  });
+});

@@ -25,12 +25,26 @@ export async function writeLineup(u, roundId, managerId, clean) {
 }
 
 /* ---------- Admin: Aufstellungen aus eingefuegtem Text (Blog) ---------- */
-export async function parseLineupPaste(roundId, text) {
+/* Ein Spieler, auf den der Manager in dieser Runde bietet, darf schon in der Aufstellung derselben Runde stehen (Ziff. 7.1, Entscheid 07.12.2026):
+   Das gilt als Eventualauftrag. Bis zur Auflösung bleibt der Spieler in der Elf, den er ersetzt; bei Zuschlag wechselt das Zuteilen
+   den Neuen gratis ein, ohne Zuschlag bleibt alles, wie es ist. Der Leser kennt solche Spieler als Kandidaten (Kennung «gebot:…»). */
+const GEBOT = 'gebot:';
+const gebotKey = (managerId, name) => `${GEBOT}${managerId}:${R.norm(name)}`;
+
+export async function parseLineupPaste(roundId, text, opts = {}) {
   const round = await D.roundById(roundId); if (!round) throw new Error('Runde?'); const b = await D.base();
   const kaders = {}; const pool = await q('select slug, name, club from bl_players');
   for (const m of b.managers) kaders[m.id] = (await D.kader(m.id, round.number)).map(p => {
     // voller kicker-Name als Alias ("Miguel" -> miguel-gutierrez), damit auch der Nachname im Blog passt; Zusatzpositionen nur, soweit sie in dieser Runde schon gelten
     const bl = pool.filter(x => x.club === p.club && playerMatches(x.slug, x.name, p.name)); return { ...p, extra_pos: R.positionsOf(p, round.number).slice(1), alias: bl.length === 1 ? bl[0].slug.split('-').filter(t => !/^\d+$/.test(t)) : [] }; });
+  // Offene Gebote dieser Runde als Kandidaten: aus der Datenbank und (für die Vorschau, bevor sie gespeichert sind) aus demselben eingefügten Text
+  const offen = (await q("select id, manager_id, player_name, club, pos, swap_out_player_id from bids where round_id=$1 and status='sealed'", [round.id])).map(x => ({ ...x, managerId: x.manager_id }));
+  for (const x of opts.extraBids || []) if (!offen.some(o => o.managerId === x.managerId && R.norm(o.player_name) === R.norm(x.player_name))) offen.push({ id: null, ...x });
+  const kandidat = {};
+  for (const o of round.bids_resolved ? [] : offen) { const kader = kaders[o.managerId]; if (!kader || !o.player_name) continue; const key = gebotKey(o.managerId, o.player_name); if (kandidat[key]) continue;
+    if (kader.some(p => R.norm(p.name) === R.norm(o.player_name) && (!o.club || p.club === o.club))) continue;   // steht schon im Kader
+    const bl = pool.filter(x => x.club === o.club && playerMatches(x.slug, x.name, o.player_name));
+    kandidat[key] = o; kader.push({ id: key, manager_id: o.managerId, name: o.player_name, club: o.club, base_pos: o.pos || 'M', extra_pos: [], status: 'active', valid_from: round.number, gebot: true, alias: bl.length === 1 ? bl[0].slug.split('-').filter(t => !/^\d+$/.test(t)) : [] }); }
   // Basis fuer reine Wechsel-Posts ("Kramaric für Lemperle", "Keine Wechsel"): die Aufstellung der Vorrunde
   const bases = {}; for (const m of b.managers) bases[m.id] = await D.prevLineup(round, m.id);
   // Spieler, die nicht mehr im Kader sind (entlassen, abgegeben), aber in der Vorrunde oder im Post noch auftauchen
@@ -42,6 +56,27 @@ export async function parseLineupPaste(roundId, text) {
   const prevRound = await one('select * from rounds where number < $1 and deadline is not null order by number desc limit 1', [round.number]);
   const parsed = parseLineupText(text, b.managers.map(m => ({ id: m.id, name: m.name })), id => kaders[id], { clubs: (b.clubs || []).map(c => c.name || c.id), roundNumbers: [round.number, round.matchday].filter(Boolean), roundLabel: round.label,
     baseOf: id => bases[id], goneOf, eventualOf, notBefore: prevRound?.deadline || null, deadline: round.deadline || null });
+  // Gebotene Spieler in der Elf: herausfinden, wen sie ersetzen, und die Elf bis zur Auflösung mit dem bisherigen Spieler führen
+  for (const x of parsed.blocks) { x.eventual = []; const virt = Object.keys(x.entries).filter(pid => pid.startsWith(GEBOT)); if (!virt.length) continue;
+    const kader = kaders[x.managerId]; const byId = Object.fromEntries(kader.map(p => [p.id, p])); const base = bases[x.managerId]?.entries || {}; const e = { ...x.entries };
+    const vergeben = new Set(Object.entries(x.ersetzt || {}).filter(([pid]) => e[pid]).flatMap(([, v]) => v));
+    for (const vid of virt) { const vp = byId[vid]; const o = kandidat[vid]; const echt = pid => pid && !pid.startsWith(GEBOT) && byId[pid] && !e[pid];
+      let outId = (x.ersetzt?.[vid] || []).find(echt) || (echt(o.swap_out_player_id) ? o.swap_out_player_id : null);   // im Post genannt («X für Y»), sonst am Gebot
+      if (!outId) { const weg = Object.keys(base).filter(pid => echt(pid) && !vergeben.has(pid));   // sonst: wer aus der bisherigen Elf fehlt
+        const neuOhnePartner = Object.keys(e).filter(pid => !base[pid] && pid !== vid && !(x.ersetzt?.[pid] || []).length).length;
+        if (weg.length === 1 && neuOhnePartner === 0) outId = weg[0]; else { const gleich = weg.filter(pid => base[pid].pos === e[vid].pos); if (gleich.length === 1 && neuOhnePartner === 0) outId = gleich[0]; } }
+      if (!outId) { x.problems.push(`${vp.name} ist erst geboten: wen ersetzt er bei Zuschlag? Im Einfügefeld «${vp.name} für …» schreiben`); delete e[vid]; continue; }
+      vergeben.add(outId); const out = byId[outId]; const pos = base[outId]?.pos || (R.positionsOf(out, round.number).includes(e[vid].pos) ? e[vid].pos : out.base_pos);
+      x.eventual.push({ bidId: o.id, inName: vp.name, inPos: e[vid].pos, outId, outName: out.name, amGebot: o.swap_out_player_id || null });
+      delete e[vid]; e[outId] = { pos }; }
+    // die Elf ohne Zuschlag muss für sich zulässig sein
+    const real = Object.fromEntries(kader.filter(p => !p.gebot).map(p => [p.id, p])); const fit = R.fitPositions(e, real, new Set(), round.number); if (fit) for (const [pid, pos] of Object.entries(fit.changes)) e[pid] = { pos };
+    const ohne = R.posProblems(e, real, round.number); if (ohne.length && x.eventual.length) x.problems.push(`ohne Zuschlag (${x.eventual.map(v => v.outName + ' statt ' + v.inName).join(', ')}): ${ohne.join('; ')}`);
+    for (const v of x.eventual) { x.notes.push(`Gebot dieser Runde: ${v.inName} spielt bei Zuschlag gratis für ${v.outName} (Eventualauftrag aus der Aufstellung); bis zur Auflösung und ohne Zuschlag bleibt ${v.outName}`);
+      if (v.amGebot && v.amGebot !== v.outId) x.notes.push(`${v.inName}: das Gebot nennt als Ersetzten ${byId[v.amGebot]?.name || b.players[v.amGebot]?.name || '?'}, die Aufstellung ${v.outName} – es gilt das Gebot`); }
+    x.entries = e; x.ok = x.problems.length === 0;
+    x.found = Object.entries(e).map(([pid, en]) => { const v = x.eventual.find(y => y.outId === pid); const alt = x.found.find(f => f.name === byId[pid]?.name);
+      return { name: byId[pid]?.name || pid, pos: en.pos, note: v ? `bei Zuschlag: ${v.inName}` : (alt?.note || '') }; }).sort((a, z) => 'TVMS'.indexOf(a.pos) - 'TVMS'.indexOf(z.pos)); }
   // Abgleich mit dem, was in der App schon steht: vom Manager selbst gespeichert, vom Admin, automatisch aus der
   // Vorrunde uebernommen oder noch nichts (dann gilt die Vorrunde). Im Zweifel gilt der Blog; der Unterschied wird gezeigt.
   const cur = await q('select l.*, u.role as by_role, u.manager_id as by_manager, u.name as by_name from lineups l left join users u on u.id=l.updated_by where l.round_id=$1', [round.id]);
@@ -67,10 +102,10 @@ export async function parseLineupPaste(roundId, text) {
     const other = alle.find(p => p.manager_id !== mgrId && p.status === 'active' && (n(p.name) === nn || (nn.length >= 5 && n(p.name).includes(nn)))); if (other) return `${name} (im Kader von ${b.managerName[other.manager_id]})`;
     const own = alle.find(p => p.manager_id === mgrId && (n(p.name) === nn || (nn.length >= 5 && n(p.name).includes(nn)))); if (own) return `${name} (${own.status === 'released' ? 'entlassen' : own.status}${own.valid_from > round.number ? ', gültig erst ab Runde ' + own.valid_from : ''})`;
     return `${name} (nicht im Kader)`; };
-  for (const x of parsed.blocks) { x.unmatched = x.unmatched.map(u => erklaere(x.managerId, u)); x.kaderN = (kaders[x.managerId] || []).length; x.kaderSpaeter = alle.filter(p => p.manager_id === x.managerId && p.status === 'active' && p.valid_from > round.number).map(p => `${p.name} (ab Runde ${p.valid_from})`); }
-  // Gebote noch verdeckt: kein Hindernis (der Blog liefert die Gebote ja erst). Nur wer einen neu gebotenen Spieler in der Elf nennt,
-  // wird erst nach dem Zuteilen erkannt – dann den Blog nochmals uebernehmen. Eventualauftraege setzt das Zuteilen selbst.
-  parsed.warnung = !round.bids_resolved && bids.some(x => x.status === 'sealed') ? `Die Gebote dieser Runde (${bids.filter(x => x.status === 'sealed').length}) sind noch verdeckt. Übernehmen, dann unten «Zuteilen & veröffentlichen» – Eventualaufträge kommen dabei automatisch in die Aufstellungen. Nennt eine Aufstellung einen neu gebotenen Spieler, der noch als «nicht im Kader» erscheint: nach dem Zuteilen den Blog nochmals einfügen und übernehmen.` : null;
+  for (const x of parsed.blocks) { x.unmatched = x.unmatched.map(u => erklaere(x.managerId, u)); x.kaderN = (kaders[x.managerId] || []).filter(p => !p.gebot).length; x.kaderSpaeter = alle.filter(p => p.manager_id === x.managerId && p.status === 'active' && p.valid_from > round.number).map(p => `${p.name} (ab Runde ${p.valid_from})`); }
+  // Gebote noch verdeckt: kein Hindernis (der Blog liefert die Gebote ja erst). Wer einen neu gebotenen Spieler in der Elf nennt,
+  // bekommt ihn als Eventualauftrag vermerkt (oben); das Zuteilen setzt ihn dann selbst ein.
+  parsed.warnung = !round.bids_resolved && bids.some(x => x.status === 'sealed') ? `Die Gebote dieser Runde (${bids.filter(x => x.status === 'sealed').length}) sind noch verdeckt. Übernehmen, dann unten «Zuteilen & veröffentlichen» – Eventualaufträge kommen dabei automatisch in die Aufstellungen, auch für gebotene Spieler, die ein Manager schon in seiner Elf nennt.` : null;
   // Manager ohne Post: was gilt fuer sie?
   parsed.ohnePost = parsed.missing.map(n => { const m = b.managers.find(y => y.name === n); const c = cur.find(l => l.manager_id === m.id);
     return `${n}: ${!c ? 'Vorrunde' : !c.updated_by ? 'Vorrunde (automatisch übernommen)' : 'in der App gespeichert (' + fmtStamp(c.updated_at) + ')'}`; });
@@ -78,13 +113,23 @@ export async function parseLineupPaste(roundId, text) {
 }
 
 export async function applyLineupPaste(u, roundId, text) {
-  const { parsed } = await parseLineupPaste(roundId, text);
+  const { parsed, round, b } = await parseLineupPaste(roundId, text);
   const log = []; let n = 0;
   if (parsed.warnung) log.push('ACHTUNG: ' + parsed.warnung);
   for (const x of parsed.blocks) {
     if (!x.ok) { log.push(`${x.name}: nicht übernommen (${x.problems.join('; ')})${x.selbst ? ' – die in der App gespeicherte Aufstellung bleibt' : ''}`); continue; }
-    if (x.gleich) { log.push(`${x.name}: Blog und App identisch, nichts zu ändern`); continue; }
-    await writeLineup(u, roundId, x.managerId, x.entries); n++;
+    // Gebotene Spieler in der Elf: als Eventualauftrag am Gebot vermerken (das Zuteilen wechselt sie bei Zuschlag gratis ein)
+    for (const v of x.eventual || []) { const bid = await one("select * from bids where round_id=$1 and manager_id=$2 and status='sealed' and lower(player_name)=lower($3) order by priority limit 1", [roundId, x.managerId, v.inName]);
+      if (!bid) { log.push(`${x.name}: ${v.inName} steht in der Elf, aber es gibt kein offenes Gebot dafür – nichts vermerkt`); continue; }
+      if (bid.swap_out_player_id && bid.swap_out_player_id !== v.outId) { log.push(`${x.name}: ${v.inName} – Eventualauftrag steht schon am Gebot (für ${b.players[bid.swap_out_player_id]?.name || '?'}), die Aufstellung nennt ${v.outName}; es gilt das Gebot`); continue; }
+      if (!bid.swap_out_player_id) await q("update bids set swap_out_player_id=$1, swap_auto=false, note=concat_ws(' · ', nullif(note,''), $2::text) where id=$3", [v.outId, 'Eventualauftrag aus der Aufstellung', bid.id]);
+      log.push(`${x.name}: ${v.inName} bei Zuschlag gratis für ${v.outName} (Eventualauftrag aus der Aufstellung)`); }
+    // Nach dem Zuteilen eingefügt: ein in dieser Runde gekaufter Spieler in der Elf ist gratis eingewechselt (Ziff. 7.1)
+    const gekauft = Object.keys(x.entries).filter(pid => { const p = b.players[pid]; return p && p.source === 'kauf' && p.valid_from === round.number; });
+    const frei = async () => { if (!gekauft.length) return; const lu = await one('select free_in from lineups where round_id=$1 and manager_id=$2', [roundId, x.managerId]); const neu = gekauft.filter(pid => !(lu?.free_in || []).includes(pid));
+      if (lu && neu.length) { await q('update lineups set free_in=$1 where round_id=$2 and manager_id=$3', [[...(lu.free_in || []), ...neu], roundId, x.managerId]); log.push(`${x.name}: ${neu.map(pid => b.players[pid].name).join(', ')} in dieser Runde gekauft – gratis eingewechselt`); } };
+    if (x.gleich) { await frei(); log.push(`${x.name}: Blog und App identisch, nichts zu ändern`); continue; }
+    await writeLineup(u, roundId, x.managerId, x.entries); n++; await frei();
     log.push(`${x.name}: ${Object.keys(x.entries).length} Spieler aus dem Blog gespeichert${x.selbst ? ' – überschreibt die selbst in der App gespeicherte Aufstellung' : ''}${x.diff.length ? ' (' + x.diff.join(', ') + ')' : ''}${x.notes.length ? ' – ' + x.notes.join('; ') : ''}${x.unmatched.length ? ' – nicht zugeordnet: ' + x.unmatched.join(', ') : ''}`);
   }
   if (parsed.ohnePost.length) log.push(`Ohne Post im Blog: ${parsed.ohnePost.join('; ')}`);
@@ -292,18 +337,20 @@ export async function finalizeRound(userId, roundId) {
   await audit(userId, 'round_status', { roundId, final: true });
 }
 /** Spieltagsbericht im Hintergrund anstossen (eigene Funktion mit laengerer Laufzeit). */
-export function triggerReport(roundId, { effort } = {}) {
+export function triggerReport(roundId, { effort, force } = {}) {
   const base = process.env.APP_URL || (process.env.VERCEL_PROJECT_PRODUCTION_URL ? 'https://' + process.env.VERCEL_PROJECT_PRODUCTION_URL : 'http://127.0.0.1:' + (process.env.PORT || 3000));
   if (!process.env.CRON_SECRET) return null;
-  return fetch(`${base}/api/bericht?round_id=${roundId}${effort === 'low' ? '&effort=low' : ''}&key=${process.env.CRON_SECRET}`, { method: 'POST' }).catch(e => console.error('Bericht', e.message));
+  return fetch(`${base}/api/bericht?round_id=${roundId}${effort === 'low' ? '&effort=low' : ''}${force ? '&force=1' : ''}&key=${process.env.CRON_SECRET}`, { method: 'POST' }).catch(e => console.error('Bericht', e.message));
 }
 
 /** Vorschau: Aufstellungen und Gebote aus demselben Text. */
 export async function previewBlog(roundId, text) {
-  const l = await parseLineupPaste(roundId, text); const g = await parseBidPaste(roundId, text);
+  const g = await parseBidPaste(roundId, text);
+  const extraBids = g.parsed.blocks.filter(x => x.ok).flatMap(x => x.bids.map(bd => ({ managerId: x.managerId, player_name: bd.poolName || bd.player_name, club: bd.club, pos: bd.pos, swap_out_player_id: bd.swapOut?.id || null })));
+  const l = await parseLineupPaste(roundId, text, { extraBids });
   const pl = l.parsed, pg = g.parsed;
   return { msg: `Aufstellungen: ${pl.blocks.length} erkannt, ${pl.blocks.filter(x => x.ok).length} zulässig · Gebote: ${pg.blocks.length} Manager, ${pg.blocks.filter(x => x.ok).length} zulässig`,
-    lineups: { blocks: pl.blocks.map(x => ({ ...x, entries: undefined, ambiguous: undefined })), missing: pl.missing, ohnePost: pl.ohnePost, unclear: pl.unclear, skipped: pl.skipped, warnung: pl.warnung },
+    lineups: { blocks: pl.blocks.map(x => ({ ...x, entries: undefined, ambiguous: undefined, ersetzt: undefined })), missing: pl.missing, ohnePost: pl.ohnePost, unclear: pl.unclear, skipped: pl.skipped, warnung: pl.warnung },
     bids: { blocks: pg.blocks.map(x => ({ managerId: x.managerId, name: x.name, title: x.title, maxWins: x.maxWins, groups: (x.groups || []).map(g => ({ gruppe: g.gruppe, nr: g.nr, maxWins: g.maxWins, releases: g.releases.map(p => p.name) })), budget: x.budget, ok: x.ok, problems: x.problems, notes: x.notes, unmatched: x.unmatched, bisher: x.bisher, resolved: x.resolved, releases: x.releases.map(p => p.name), bids: x.bids.map(bd => ({ priority: bd.priority, gruppe: bd.gruppe || 1, player_name: bd.player_name, club: bd.club, pos: bd.pos, price: bd.price, release: bd.release?.name || null, swapOut: bd.swapOut?.name || null, pool: bd.pool || null, poolNote: bd.poolNote || null })) })), unclear: pg.unclear, skipped: pg.skipped } };
 }
 

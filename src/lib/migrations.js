@@ -173,6 +173,38 @@ export const STEPS = [
       if (n) log.push(`${r.label}: ${n} Spieler aus ${pg.matches.length} Spielberichten`); }
     if (!log.length) log.push('keine gespeicherten Spielberichte gefunden');
     await setSetting('bl_stats_20261124', { at: new Date().toISOString(), log }); return { log }; } },
+  { key: 'rofe_evora_ilic_20261207', title: 'Röfe: der in der Runde gekaufte Codjo-Evora spielt statt Ilic – der Wechsel stand in der Aufstellung und gilt als Eventualauftrag (Meldung Sabine/Röfe, Auftrag Roman 07.12.2026)', run: async userId => {
+    const D = await import('./data'); const BI = await import('./blog-import'); const R = await import('./rules'); const log = []; const key = 'rofe_evora_ilic_20261207';
+    const fertig = async () => { await setSetting(key, { at: new Date().toISOString(), log }); return { log }; };
+    // Die Runde ergibt sich aus dem Gebot: das letzte gewonnene Gebot von Röfe auf Evora
+    const bid = await one("select b.* from bids b join rounds r on r.id=b.round_id join managers m on m.id=b.manager_id where m.name='Röfe' and b.status='won' and b.player_name ilike '%Evora%' order by r.number desc limit 1");
+    if (!bid) { log.push('Kein gewonnenes Gebot von Röfe auf Evora gefunden – nichts geändert'); return fertig(); }
+    const round = await one('select * from rounds where id=$1', [bid.round_id]); const b = await D.base(); const m = bid.manager_id;
+    const neu = b.players[BI.kaufPlayerId(b, bid, round)] || b.playersArr.find(p => p.manager_id === m && p.source === 'kauf' && p.valid_from === round.number && /evora/i.test(p.name));
+    if (!neu) { log.push(`${round.label}: gekaufter Spieler Evora nicht im Kader von Röfe gefunden – nichts geändert`); return fertig(); }
+    const lu = await one('select * from lineups where round_id=$1 and manager_id=$2', [round.id, m]);
+    if (!lu) { log.push(`${round.label}: keine Aufstellung von Röfe – nichts geändert`); return fertig(); }
+    if (lu.entries[neu.id]) { log.push(`${round.label}: ${neu.name} steht schon in Röfes Aufstellung – nichts geändert`); return fertig(); }
+    const ilic = Object.keys(lu.entries).map(pid => b.players[pid]).find(p => p && p.club === 'Union' && /^il+i[cć]$/i.test(p.name.trim()));
+    if (!ilic) { log.push(`${round.label}: Ilic (Union) steht nicht in Röfes Aufstellung – nichts geändert`); return fertig(); }
+    const punkte = async () => { const rd = await one('select * from rounds where id=$1', [round.id]); const d = await D.roundData(rd, await D.base()); return d.totals[m]; };
+    const vor = await punkte();
+    const sw = R.swapIn(lu.entries, ilic.id, neu, b.players, round.number);
+    if (!sw || !sw.ok) { log.push(`${round.label}: ${neu.name} für ${ilic.name} ergibt keine zulässige Elf – nichts geändert, bitte von Hand prüfen`); return fertig(); }
+    const frei = [...new Set([...(lu.free_in || []).filter(pid => sw.entries[pid]), neu.id])];
+    await q('update lineups set entries=$1, free_in=$2, updated_at=now() where round_id=$3 and manager_id=$4', [JSON.stringify(sw.entries), frei, round.id, m]);
+    await q("update bids set swap_out_player_id=coalesce(swap_out_player_id,$1), reason=concat_ws(' · ', nullif(reason,''), $2::text) where id=$3", [ilic.id, `eingewechselt für ${ilic.name} (nachgetragen 07.12.2026)`, bid.id]);
+    log.push(`${round.label}: ${neu.name} für ${ilic.name} in Röfes Aufstellung, gratis (Eventualauftrag)${Object.keys(sw.changes).length ? ' · ' + Object.entries(sw.changes).map(([pid, p2]) => `${b.players[pid]?.name || pid} als ${p2}`).join(', ') : ''}`);
+    // Werte des Neuen für diese Runde: fehlen sie (Import lief vor dem Zuteilen), die Runde aus dem kicker-Eingang nachlesen
+    const hat = await one('select start from results where round_id=$1 and player_id=$2', [round.id, neu.id]);
+    if (!hat) { try { const K = await import('./kicker'); const imp = await K.importInbox(round.matchday, { roundId: round.id, userId, auto: true }); log.push('kicker-Werte der Runde aus dem Eingang nachgelesen: ' + K.importSummary(imp).join(', ') + (imp.errors.length ? ' · Probleme: ' + imp.errors.join(' · ') : '')); }
+      catch (e) { log.push(`ACHTUNG: ${neu.name} hat für ${round.label} noch keine kicker-Werte und der Eingang liess sich nicht nachlesen (${e.message}) – Rundenseite › «Runde wieder öffnen» › «Eingang erneut importieren» oder den Wert von Hand setzen`); } }
+    else log.push(`${neu.name}: kicker-Werte der Runde sind vorhanden`);
+    const nach = await punkte(); const zeile = t => `Punkte ${t.punkte}, Zu-null ${t.shutout}, Assists ${t.assist}, Tore ${t.tore}, Karten ${t.karten}, Team der Runde ${t.tdr}, Starts ${t.start}`;
+    log.push(`Röfe ${round.label} vorher: ${zeile(vor)}`, `Röfe ${round.label} nachher: ${zeile(nach)}`);
+    await audit(userId, 'lineup', { roundId: round.id, managerId: m, entries: sw.entries, grund: 'Eventualauftrag aus der Aufstellung nachgetragen (Evora für Ilic)' });
+    if (round.status === 'final') { try { const rep = BI.triggerReport(round.id, { force: true }); if (rep) { const { waitUntil } = await import('@vercel/functions'); waitUntil(rep); log.push('Spieltagsbericht wird neu geschrieben (Seite «Bericht»)'); } } catch (e) { log.push('Bericht bitte von Hand neu schreiben lassen: ' + e.message); } }
+    return fertig(); } },
   { key: 'ewige_rangliste', title: 'Hall of Fame: ewige Rangliste 1999/00 – 2025/26 (27 Saisons aus dem Excel)', run: async userId => { const log = []; for (const s of ewigeSeed) { const n = await HOF.importSeason(s.season, s.rows, 'Ewige Rangliste (Excel)'); log.push(`${s.season}: ${n} Plätze, Meister ${s.rows.filter(r => r.rank === 1).map(r => r.manager).join(' & ')}`); } await setSetting('ewige_rangliste', { at: new Date().toISOString(), log }); return { log }; } },
   { key: 'qa_20261009', title: 'Bereinigung 09.10.2026: doppelte Korrektur-Notizen entfernt, Positionserwerbe der Korrektur 20.09. datiert', run: async userId => {
     const log = [];
